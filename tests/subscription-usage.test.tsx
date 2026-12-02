@@ -18,6 +18,7 @@ test("only explicit subscription route IDs count as subscription use; names stay
 	assert.equal(subscriptionLabel("chatgpt:gpt-5"), "ChatGPT");
 	assert.equal(subscriptionLabel("github-copilot-subscription:fixture"), "GitHub Copilot");
 	assert.equal(subscriptionLabel("xai-subscription:grok"), "Grok");
+	assert.equal(subscriptionLabel("openai-codex-subscription:fixture"), "OpenAI Codex (legacy)");
 	for (const model of ["openai:gpt-5", "xai:grok", "github-copilot:fixture", "meta:muse", "radius:any", "kimi-coding:any"]) assert(!isSubscriptionModel(model));
 	assert.deepEqual(subscriptionLabels(["chatgpt:a", "xai-subscription:b", "chatgpt:c", "github-copilot-subscription:d"]), ["ChatGPT", "Grok", "GitHub Copilot"]);
 	assert.equal(planCostLabel(0.12, ["Grok"], (n) => `$${n.toFixed(2)}`), "$0.12 + Grok");
@@ -40,4 +41,12 @@ test("model menu distinguishes subscription connection and shows provider label 
 	const native = piModels().getModels("xai")[0]!;
 	const html = renderToStaticMarkup(<ModelMenuList models={[toModelDto({ ...native, provider: "xai-subscription" })]} effectiveId={undefined} onPick={() => {}} />);
 	assert(html.includes("Grok (subscription)")); assert(html.includes(">Grok</span>")); assert(!html.includes("USD per 1M")); assert(!html.includes("$0"));
+});
+test("Codex models show subscription labels and do not contribute API charges", () => {
+	const native = piModels().getModels("openai-codex")[0]!;
+	const html = renderToStaticMarkup(<ModelMenuList models={[toModelDto({ ...native, provider: "openai-codex-subscription" })]} effectiveId={undefined} onPick={() => {}} />);
+	assert(html.includes("OpenAI Codex (legacy) (subscription)")); assert(!html.includes("USD per 1M"));
+	const pricing = sessionCost({ turns: [turn(`openai-codex-subscription:${native.id}`, "codex")] });
+	assert.equal(pricing.subscription, 1); assert.equal(pricing.unpriced, 0); assert.equal(pricing.cost, 0);
+	assert.deepEqual(pricing.subscriptionProviders, ["OpenAI Codex (legacy)"]);
 });

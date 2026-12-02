@@ -9,7 +9,9 @@ import { runSubagent } from "../src/agent/subagents/pi-run.ts";
 import * as fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { zstdDecompressSync } from "node:zlib";
 import { backgroundCaptureDir, backgroundCaptureStream, createBackgroundCapture } from "../src/agent/background-capture.ts";
+import { codexCredential } from "./fixtures/codex-credential.ts";
 
 const originalSend = Object.getOwnPropertyDescriptor(process, "send"), originalConnected = Object.getOwnPropertyDescriptor(process, "connected");
 const marker = process.env.LH_DESKTOP_SERVER, secret = process.env.LH_DESKTOP_API_SECRET;
@@ -28,7 +30,7 @@ before(async () => {
 	process.env.XAI_API_KEY = "fixture-must-never-be-used"; process.env.COPILOT_GITHUB_TOKEN = "fixture-api-route-only";
 	Object.defineProperty(process, "connected", { configurable: true, value: true });
 	Object.defineProperty(process, "send", { configurable: true, value: (message: any, callback?: () => void) => {
-		sends++; queueMicrotask(() => emit({ channel: "lh:subscriptions", id: message.id, op: message.op, ...(denied && message.op === "lease" ? { ok: false, error: "fixture expired refresh" } : { ok: true, value: message.op === "snapshot" ? snapshot() : { scope: message.scope, auth: { apiKey: "fixture-oauth-only", ...(message.scope.providerId === "github-copilot" ? { baseUrl: "https://api.business.githubcopilot.com", headers: { "x-fixture-auth": "native-retained" } } : {}) } } }) }));
+		sends++; queueMicrotask(() => emit({ channel: "lh:subscriptions", id: message.id, op: message.op, ...(denied && message.op === "lease" ? { ok: false, error: "fixture expired refresh" } : { ok: true, value: message.op === "snapshot" ? snapshot() : { scope: message.scope, auth: { apiKey: message.scope.providerId === "openai-codex" ? codexCredential().access : "fixture-oauth-only", ...(message.scope.providerId === "github-copilot" ? { baseUrl: "https://api.business.githubcopilot.com", headers: { "x-fixture-auth": "native-retained" } } : {}) } } }) }));
 		callback?.(); return true;
 	} });
 	await refreshSubscriptionModels();
@@ -64,10 +66,15 @@ for (const p of NATIVE_SUBSCRIPTIONS) test(`${p.providerId}: every SDK transport
 		const result = await backgroundCaptureStream(engine.streamFn, capture)(engine.model, context, {
 			onPayload: (raw, selected) => { payloadObserved = true; assert.equal(selected.provider, p.providerId); return { ...raw as object, model: "caller-cannot-replace-selected" }; },
 			fetch: async (input, init) => {
-				requests++; const request = new Request(input, init), body = await request.json(); actualBody = body;
-				assert.equal(request.headers.get("authorization"), "Bearer fixture-oauth-only");
+				requests++; const request = new Request(input, init);
+				const body = request.headers.get("content-encoding") === "zstd"
+					? JSON.parse(zstdDecompressSync(Buffer.from(await request.arrayBuffer())).toString("utf8"))
+					: await request.json();
+				actualBody = body;
+				assert.equal(request.headers.get("authorization"), `Bearer ${p.providerId === "openai-codex" ? codexCredential().access : "fixture-oauth-only"}`);
 				assert.equal(body.model, native.id);
 				if (p.providerId === "github-copilot") { assert.equal(new URL(request.url).origin, "https://api.business.githubcopilot.com"); assert.equal(request.headers.get("x-fixture-auth"), "native-retained"); }
+				else if (p.providerId === "openai-codex") { assert.equal(request.url, "https://chatgpt.com/backend-api/codex/responses"); assert.equal(request.headers.get("chatgpt-account-id"), "fixture-codex-account"); }
 				else assert.equal(new URL(request.url).origin, "https://api.x.ai");
 				return new Response('{"error":{"message":"private-fixture-provider-detail"}}', { status: 401, headers: { "content-type": "application/json" } });
 			},
@@ -81,6 +88,44 @@ for (const p of NATIVE_SUBSCRIPTIONS) test(`${p.providerId}: every SDK transport
 		assert(!JSON.stringify(record).includes("fixture-oauth-only"));
 		assert(!JSON.stringify(record).includes("native-retained"));
 	}
+});
+test("Codex uses HTTP admission even when WebSocket is requested, and preserves completed output", async () => {
+	const native = piModels().getModels("openai-codex")[0]!;
+	let dispatched = 0, requests = 0;
+	const engine = piEngineForSpec({ provider: "openai-codex-subscription", id: native.id }, false, {
+		captured: () => {}, beforeDispatch: () => { dispatched++; }, noDispatch: () => assert.fail("request should be admitted"),
+	});
+	const item = { type: "message", id: "msg_fixture", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Connected", annotations: [] }] };
+	const events = [
+		{ type: "response.created", response: { id: "resp_fixture" } },
+		{ type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } },
+		{ type: "response.content_part.added", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
+		{ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Connected" },
+		{ type: "response.output_item.done", output_index: 0, item },
+		{ type: "response.completed", response: { id: "resp_fixture", status: "completed", output: [item], usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 } } },
+	];
+	const result = await engine.streamFn(engine.model, context, {
+		transport: "websocket",
+		fetch: async () => {
+			requests++; assert.equal(dispatched, 1);
+			return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+		},
+	}).result();
+	assert.equal(requests, 1); assert.equal(dispatched, 1); assert.equal(result.stopReason, "stop");
+	assert.equal(result.provider, "openai-codex-subscription"); assert.equal(result.usage.totalTokens, 14);
+	assert(result.content.some((part) => part.type === "text" && part.text === "Connected"));
+});
+test("Codex cancellation while preparing the payload never dispatches or admits usage", async () => {
+	const native = piModels().getModels("openai-codex")[0]!, abort = new AbortController();
+	let requests = 0, denied = 0;
+	const engine = piEngineForSpec({ provider: "openai-codex-subscription", id: native.id }, false, {
+		captured: () => {}, beforeDispatch: () => assert.fail("cancelled request must not be admitted"), noDispatch: () => { denied++; },
+	});
+	const result = await engine.streamFn(engine.model, context, {
+		signal: abort.signal, onPayload: () => { abort.abort(); },
+		fetch: async () => { requests++; throw new Error("must not dispatch"); },
+	}).result();
+	assert.equal(result.stopReason, "aborted"); assert.equal(requests, 0); assert.equal(denied, 1);
 });
 test("failed OAuth lease never dispatches despite valid-looking ambient keys; forbidden auth overrides do not dispatch", async () => {
 	let requests = 0; denied = true;

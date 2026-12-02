@@ -19,6 +19,7 @@ describe("offline native Pi Google initialization gate", () => {
 		for (const provider of ["google", "opencode", "opencode-go"]) assert.ok(String(result.stdout).includes(`${provider}: native lazy Google adapter reached onPayload`));
 		assert.ok(String(result.stdout).includes("amazon-bedrock: native lazy Bedrock adapter reached onPayload"));
 		assert.match(String(result.stdout), /zero network attempts/);
+		assert.match(String(result.stdout), /openai-codex: public native OAuth and 1 transport APIs initialized offline/);
 	});
 	it("rejects a missing Pi entry instead of treating any error as success", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-provider-missing-"));

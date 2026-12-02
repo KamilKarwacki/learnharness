@@ -7,22 +7,24 @@ import { createRequire } from "node:module";
 import { createModels, type OAuthCredential, type ProviderAuthInteraction } from "@earendil-works/pi-ai";
 import { githubCopilotProvider } from "@earendil-works/pi-ai/providers/github-copilot";
 import { xaiProvider } from "@earendil-works/pi-ai/providers/xai";
+import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import type { NativeSubscriptionScope } from "../src/core/contracts/subscriptions.ts";
+import { codexCredential } from "./fixtures/codex-credential.ts";
 const require = createRequire(import.meta.url);
 const { createSubscriptions, loadSubscriptionSDK, validEndpoint, publicError } = require("../electron/subscriptions.cjs");
 const { fileStore, validateState } = require("../electron/subscription-store.cjs");
 const { subscriptionControl } = require("../electron/subscription-ipc.cjs");
-const ids = ["github-copilot", "xai"] as const;
-const credential = (id: string, expires = Date.now() + 3600000): OAuthCredential => ({ type: "oauth", access: id === "xai" ? "fixture-xai-access" : "tid=fixture;proxy-ep=proxy.individual.githubcopilot.com;", refresh: "fixture-refresh", expires, ...(id === "github-copilot" ? { availableModelIds: [githubCopilotProvider().getModels()[0]!.id] } : {}) });
+const ids = ["github-copilot", "xai", "openai-codex"] as const;
+const credential = (id: string, expires = Date.now() + 3600000): OAuthCredential => id === "openai-codex" ? codexCredential(expires) : ({ type: "oauth", access: id === "xai" ? "fixture-xai-access" : "tid=fixture;proxy-ep=proxy.individual.githubcopilot.com;", refresh: "fixture-refresh", expires, ...(id === "github-copilot" ? { availableModelIds: [githubCopilotProvider().getModels()[0]!.id] } : {}) });
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>((done) => { resolve = done; }); return { resolve, promise }; }
 async function fixture(options: { login?: (id: string, interaction: ProviderAuthInteraction) => Promise<OAuthCredential>; refresh?: (id: string, value: OAuthCredential, signal: AbortSignal) => Promise<OAuthCredential>; stores?: Record<string, unknown> } = {}) {
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "lh-subscription-auth-"));
 	let refreshes = 0;
 	const factory = (id: string) => {
-		const native = id === "xai" ? xaiProvider() : githubCopilotProvider();
+		const native = id === "openai-codex" ? openaiCodexProvider() : id === "xai" ? xaiProvider() : githubCopilotProvider();
 		return { ...native, auth: { ...native.auth, oauth: { ...native.auth.oauth!, login: (interaction: ProviderAuthInteraction) => options.login?.(id, interaction) ?? Promise.resolve(credential(id)), refresh: async (value: OAuthCredential, signal: AbortSignal) => { refreshes++; return options.refresh?.(id, value, signal) ?? { ...credential(id), refresh: "fixture-rotated" }; } } } };
 	};
-	const sdk = { createModels, githubCopilotProvider: () => factory("github-copilot"), xaiProvider: () => factory("xai") };
+	const sdk = { createModels, githubCopilotProvider: () => factory("github-copilot"), xaiProvider: () => factory("xai"), openaiCodexProvider: () => factory("openai-codex") };
 	const updates: any[] = [], opened: string[] = [];
 	const controller = createSubscriptions({ directory, sdk, stores: options.stores, openExternal: async (url: string) => { opened.push(url); }, onChange: (snapshot: unknown) => updates.push(snapshot) });
 	await controller.ready;
@@ -35,7 +37,7 @@ async function fixture(options: { login?: (id: string, interaction: ProviderAuth
 test("main loader resolves Pi's import-only PUBLIC package exports and native OAuth without a CLI or network", async () => {
 	const sdk = await loadSubscriptionSDK(path.resolve(import.meta.dirname, ".."));
 	assert.equal(typeof sdk.createModels, "function");
-	for (const [id, factory] of [["github-copilot", sdk.githubCopilotProvider], ["xai", sdk.xaiProvider]] as const) {
+	for (const [id, factory] of [["github-copilot", sdk.githubCopilotProvider], ["xai", sdk.xaiProvider], ["openai-codex", sdk.openaiCodexProvider]] as const) {
 		const provider = factory(), store = new sdk.InMemoryCredentialStore(); await store.modify(id, () => credential(id));
 		const models = sdk.createModels({ credentials: store }); models.setProvider({ ...provider, auth: { oauth: provider.auth.oauth } });
 		const resolved = await models.getAuth(provider.getModels()[0]); assert.equal(resolved.auth.apiKey, credential(id).access);
@@ -75,6 +77,50 @@ test("parallel expired-token requests refresh once, preserve native extension me
 		const saved = JSON.parse(await fs.readFile(path.join(f.directory, "github-copilot-credentials.json"), "utf8"));
 		assert.equal(saved.credential.refresh, "rotated-single-writer"); assert.equal(saved.credential.extraNativeField, "retained");
 	} finally { await f.cleanup(); }
+});
+test("Codex device login uses Pi's native selection, code exchange, persistence and refresh", async () => {
+	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "lh-codex-login-"));
+	const originalFetch = globalThis.fetch;
+	const requests: string[] = [];
+	let controller: ReturnType<typeof createSubscriptions>;
+	globalThis.fetch = async (input, init) => {
+		const url = String(input); requests.push(url);
+		if (url === "https://auth.openai.com/api/accounts/deviceauth/usercode") return Response.json({ device_auth_id: "private-device-id", user_code: "PUBLIC-CODE", interval: 0 });
+		if (url === "https://auth.openai.com/api/accounts/deviceauth/token") return Response.json({ authorization_code: "fixture-code", code_verifier: "fixture-verifier" });
+		assert.equal(url, "https://auth.openai.com/oauth/token");
+		const form = new URLSearchParams(String(init?.body));
+		assert(["authorization_code", "refresh_token"].includes(form.get("grant_type")!));
+		if (form.get("grant_type") === "authorization_code") { assert.equal(form.get("code"), "fixture-code"); assert.equal(form.get("code_verifier"), "fixture-verifier"); }
+		else assert.equal(form.get("refresh_token"), "fixture-initial-refresh");
+		return Response.json({ access_token: codexCredential().access, refresh_token: form.get("grant_type") === "refresh_token" ? "fixture-rotated-refresh" : "fixture-initial-refresh", expires_in: form.get("grant_type") === "refresh_token" ? 3600 : 0 });
+	};
+	try {
+		controller = createSubscriptions({ directory, sdk: { createModels, githubCopilotProvider, xaiProvider, openaiCodexProvider }, openExternal: async () => {} });
+		await controller.ready;
+		const pending = controller.login("openai-codex");
+		await new Promise((resolve) => setImmediate(resolve));
+		const status = (await controller.status()).find((s: any) => s.providerId === "openai-codex");
+		const { attemptId, prompt } = status.interaction;
+		assert.deepEqual(prompt.options.map((option: any) => option.id), ["browser", "device_code"]);
+		await assert.rejects(controller.respond("openai-codex", attemptId, prompt.id, "unknown"));
+		await controller.respond("openai-codex", attemptId, prompt.id, "device_code");
+		await pending;
+		const snapshot = await controller.snapshot(), connected = snapshot.statuses.find((s: any) => s.providerId === "openai-codex");
+		assert(connected.connected); assert(snapshot.models["openai-codex"].every((model: any) => model.api === "openai-codex-responses"));
+		const scope = { providerId: "openai-codex", connectionId: connected.connectionId, epoch: connected.epoch, authorityRevision: connected.authorityRevision, selectedModelId: snapshot.models["openai-codex"][0].id };
+		assert.equal((await controller.lease(scope, false)).auth.apiKey, codexCredential().access);
+		const saved = JSON.parse(await fs.readFile(path.join(directory, "openai-codex-credentials.json"), "utf8"));
+		assert.equal(saved.credential.refresh, "fixture-rotated-refresh"); assert.equal(saved.credential.accountId, "fixture-codex-account");
+		assert.equal(requests.length, 4);
+	} finally { controller?.close(); globalThis.fetch = originalFetch; await fs.rm(directory, { recursive: true, force: true }); }
+});
+test("Codex credentials require account metadata and its endpoint cannot redirect the bearer token", () => {
+	const state = { version: 1, allowBackgroundUse: true, connectionId: "b5ac22b7-dfe3-4e52-ae0a-6da2990d4aef", credential: codexCredential() };
+	validateState("openai-codex", state);
+	assert.throws(() => validateState("openai-codex", { ...state, credential: { ...state.credential, accountId: undefined } }));
+	assert(validEndpoint("openai-codex", { apiKey: state.credential.access }));
+	assert(validEndpoint("openai-codex", { apiKey: state.credential.access, baseUrl: "https://chatgpt.com/backend-api" }));
+	for (const baseUrl of ["https://api.openai.com/v1", "https://chatgpt.com.evil.invalid/backend-api", "http://chatgpt.com/backend-api", "https://chatgpt.com/backend-api?redirect=evil", "https://chatgpt.com/other", "https://user:pass@chatgpt.com/backend-api"]) assert(!validEndpoint("openai-codex", { apiKey: state.credential.access, baseUrl }));
 });
 test("background changes retain foreground scope; replacement and disconnect invalidate old leases", async () => {
 	const f = await fixture();
